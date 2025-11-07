@@ -1,0 +1,347 @@
+"""
+neptune_impl.py
+
+NeptuneStorage: an Amazon Neptune (openCypher via boto3 neptunedata) implementation
+similar in shape and API to neo4j_impl.py (your uploaded reference). See:
+- neo4j_impl.py (reference) - used to match method names/behavior. :contentReference[oaicite:2]{index=2}
+- Neptune Data API / openCypher docs. :contentReference[oaicite:3]{index=3}
+"""
+
+import os
+import json
+import logging
+import configparser
+from dataclasses import dataclass
+from typing import Optional, List, Dict, Tuple
+
+import boto3
+from botocore.config import Config
+from botocore.exceptions import ClientError
+
+from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
+
+# Import your project dependencies like BaseGraphStorage, KnowledgeGraph, etc.
+# from ..base import BaseGraphStorage
+# from ..types import KnowledgeGraph, KnowledgeGraphNode, KnowledgeGraphEdge
+# from ..constants import GRAPH_FIELD_SEP
+# from ..utils import logger
+
+# For this standalone example, we'll stub minimal logger:
+logger = logging.getLogger("neptune_impl")
+logging.getLogger("botocore").setLevel(logging.ERROR)
+
+# Read config file (optional)
+config = configparser.ConfigParser()
+config.read("config.ini", encoding="utf-8")
+
+
+@dataclass
+class NeptuneStorage:  # replace with: class NeptuneStorage(BaseGraphStorage) if available
+    """
+    Minimal drop-in for the neo4j_impl interface using Amazon Neptune Data API (openCypher).
+    Adjust to inherit BaseGraphStorage and use your project's types where necessary.
+    """
+
+    namespace: str
+    global_config: dict
+    embedding_func: Optional[callable] = None
+    workspace: Optional[str] = None
+
+    def __post_init__(self):
+        # env override for workspace (match neo4j_impl behavior)
+        neptune_workspace = os.environ.get("NEPTUNE_WORKSPACE")
+        if neptune_workspace and neptune_workspace.strip():
+            self.workspace = neptune_workspace
+
+        self._client = None
+        # optional 'database' / graph name semantics can be added if needed
+        self._endpoint_url = os.environ.get(
+            "NEPTUNE_DATA_API_ENDPOINT", config.get("neptune", "endpoint", fallback=None)
+        )
+        self._region = os.environ.get(
+            "AWS_REGION", config.get("aws", "region", fallback=None)
+        )
+        # IAM auth or AWS credentials are handled by boto3 as usual (env, role, profile, etc.)
+
+    def _get_workspace_label(self) -> str:
+        return self.workspace if self.workspace else "base"
+
+    def initialize(self):
+        """
+        Create boto3 neptunedata client. If you use IAM auth or a specific endpoint,
+        configure via environment variables or config.ini (endpoint, region).
+        """
+        # Use a small retry/backoff config for the client
+        botocore_cfg = Config(retries={"max_attempts": 3, "mode": "standard"})
+        client_kwargs = {"service_name": "neptunedata", "config": botocore_cfg}
+        if self._region:
+            client_kwargs["region_name"] = self._region
+        if self._endpoint_url:
+            client_kwargs["endpoint_url"] = self._endpoint_url
+
+        # Create client — boto3 will sign requests (works with public endpoints or VPC access)
+        self._client = boto3.client(**client_kwargs)
+        logger.info("Neptune neptunedata client initialized")
+
+    def finalize(self):
+        """Close/cleanup client if needed (boto3 has no explicit close)."""
+        self._client = None
+
+    # Helper to execute an openCypher query using the Neptune Data API.
+    def _run_cypher(self, query: str, parameters: Optional[dict] = None) -> dict:
+        """
+        Execute an openCypher query and return the JSON-decoded 'results' value.
+
+        Notes:
+        - execute_open_cypher_query accepts `openCypherQuery` and a `parameters` JSON string.
+        - Response has a top-level 'results' JSON value. See AWS docs. :contentReference[oaicite:4]{index=4}
+        """
+        if not self._client:
+            raise RuntimeError("Neptune client not initialized. Call initialize() first.")
+
+        call_args = {"openCypherQuery": query}
+        if parameters:
+            # Neptune expects a JSON-encoded string for parameters
+            call_args["parameters"] = json.dumps(parameters)
+
+        try:
+            resp = self._client.execute_open_cypher_query(**call_args)
+            # The API returns a JSON in "results"; depending on the query it might be a list/obj
+            results = resp.get("results")
+            return results
+        except ClientError as e:
+            logger.error(f"Neptune ClientError running query: {e}")
+            raise
+        except Exception as e:
+            logger.error(f"Error running openCypher query: {e}")
+            raise
+
+    # -----------------------
+    # Basic CRUD operations
+    # -----------------------
+
+    def has_node(self, node_id: str) -> bool:
+        workspace_label = self._get_workspace_label()
+        q = f"MATCH (n:`{workspace_label}` {{entity_id: $entity_id}}) RETURN COUNT(n) > 0 AS node_exists"
+        params = {"entity_id": node_id}
+        results = self._run_cypher(q, params)
+        # results shape may vary; often it's something like [{"node_exists": True}] or a nested structure.
+        # We'll defensively parse common shapes.
+        try:
+            if isinstance(results, list) and len(results) > 0:
+                row = results[0]
+                if isinstance(row, dict) and "node_exists" in row:
+                    return bool(row["node_exists"])
+            # fallback: try string match
+            return False
+        except Exception:
+            return False
+
+    def has_edge(self, source_node_id: str, target_node_id: str) -> bool:
+        workspace_label = self._get_workspace_label()
+        q = (
+            f"MATCH (a:`{workspace_label}` {{entity_id: $src}})-[r]-(b:`{workspace_label}` {{entity_id: $tgt}}) "
+            "RETURN COUNT(r) > 0 AS edgeExists"
+        )
+        params = {"src": source_node_id, "tgt": target_node_id}
+        results = self._run_cypher(q, params)
+        try:
+            if isinstance(results, list) and len(results) > 0:
+                row = results[0]
+                if isinstance(row, dict) and "edgeExists" in row:
+                    return bool(row["edgeExists"])
+            return False
+        except Exception:
+            return False
+
+    @retry(
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=1, min=2, max=8),
+        retry=retry_if_exception_type(Exception),
+    )
+    def upsert_node(self, node_id: str, node_data: dict) -> None:
+        """
+        Upsert node using MERGE + SET semantics; store entity_id and entity_type like neo4j_impl.
+        """
+        workspace_label = self._get_workspace_label()
+        props = dict(node_data)  # copy
+        if "entity_id" not in props:
+            raise ValueError("node_data must contain 'entity_id'")
+
+        entity_type = props.get("entity_type", "Entity")
+        # use MERGE and SET n += $properties (Neptune openCypher supports this)
+        q = f"""
+        MERGE (n:`{workspace_label}` {{entity_id: $entity_id}})
+        SET n += $properties
+        SET n:`{entity_type}`
+        RETURN n
+        """
+        params = {"entity_id": node_id, "properties": props}
+        self._run_cypher(q, params)
+
+    @retry(
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=1, min=2, max=8),
+        retry=retry_if_exception_type(Exception),
+    )
+    def upsert_edge(self, source_node_id: str, target_node_id: str, edge_data: dict) -> None:
+        """
+        Upsert edge between two existing nodes (assumes nodes exist with entity_id).
+        Uses MERGE for the relationship and sets properties on the relationship.
+        """
+        workspace_label = self._get_workspace_label()
+        props = dict(edge_data)
+        q = f"""
+        MATCH (s:`{workspace_label}` {{entity_id: $src}})
+        MATCH (t:`{workspace_label}` {{entity_id: $tgt}})
+        MERGE (s)-[r:DIRECTED]-(t)
+        SET r += $properties
+        RETURN r
+        """
+        params = {"src": source_node_id, "tgt": target_node_id, "properties": props}
+        self._run_cypher(q, params)
+
+    def get_node(self, node_id: str) -> Optional[dict]:
+        workspace_label = self._get_workspace_label()
+        q = f"MATCH (n:`{workspace_label}` {{entity_id: $entity_id}}) RETURN n LIMIT 1"
+        resp = self._run_cypher(q, {"entity_id": node_id})
+        # Parsing vary by result format; try to extract a property map
+        if not resp:
+            return None
+        # if result is [{"n": {"entity_id": "...", "prop": ...}}]
+        first = resp[0]
+        if isinstance(first, dict):
+            # Try common shapes:
+            if "n" in first and isinstance(first["n"], dict):
+                return dict(first["n"])
+            # If row itself is the node dict
+            if "entity_id" in first:
+                return dict(first)
+        return None
+
+    def get_nodes_batch(self, node_ids: List[str]) -> Dict[str, dict]:
+        """
+        Fetch multiple nodes using UNWIND.
+        """
+        workspace_label = self._get_workspace_label()
+        q = f"""
+        UNWIND $node_ids AS id
+        MATCH (n:`{workspace_label}` {{entity_id: id}})
+        RETURN n.entity_id AS entity_id, n AS node
+        """
+        resp = self._run_cypher(q, {"node_ids": node_ids})
+        nodes = {}
+        if not resp:
+            return nodes
+        for row in resp:
+            if isinstance(row, dict) and "entity_id" in row and "node" in row:
+                nodes[row["entity_id"]] = dict(row["node"])
+        return nodes
+
+    def get_edge(self, source_node_id: str, target_node_id: str) -> Optional[dict]:
+        workspace_label = self._get_workspace_label()
+        q = f"""
+        MATCH (a:`{workspace_label}` {{entity_id: $src}})-[r]-(b:`{workspace_label}` {{entity_id: $tgt}})
+        RETURN properties(r) AS edge_properties
+        LIMIT 1
+        """
+        resp = self._run_cypher(q, {"src": source_node_id, "tgt": target_node_id})
+        if not resp:
+            return None
+        first = resp[0]
+        if isinstance(first, dict) and "edge_properties" in first:
+            props = dict(first["edge_properties"])
+            # ensure default keys exist similar to neo4j_impl.py
+            for k, default in (("weight", 1.0), ("source_id", None), ("description", None), ("keywords", None)):
+                props.setdefault(k, default)
+            return props
+        return None
+
+    def get_edges_batch(self, pairs: List[dict]) -> Dict[Tuple[str, str], dict]:
+        """
+        Accept pairs like [{"src":"A","tgt":"B"}, ...] and return dict[(src,tgt)] = props
+        """
+        workspace_label = self._get_workspace_label()
+        q = f"""
+        UNWIND $pairs AS pair
+        MATCH (s:`{workspace_label}` {{entity_id: pair.src}})-[r]-(t:`{workspace_label}` {{entity_id: pair.tgt}})
+        RETURN pair.src AS src, pair.tgt AS tgt, collect(properties(r)) AS edges
+        """
+        resp = self._run_cypher(q, {"pairs": pairs})
+        edges = {}
+        if not resp:
+            # initialize defaults for requested pairs
+            for p in pairs:
+                edges[(p["src"], p["tgt"])] = {"weight": 1.0, "source_id": None, "description": None, "keywords": None}
+            return edges
+
+        for row in resp:
+            src = row.get("src")
+            tgt = row.get("tgt")
+            collected = row.get("edges", [])
+            if collected and isinstance(collected, list) and len(collected) > 0:
+                props = dict(collected[0])
+                for k, default in (("weight", 1.0), ("source_id", None), ("description", None), ("keywords", None)):
+                    props.setdefault(k, default)
+                edges[(src, tgt)] = props
+            else:
+                edges[(src, tgt)] = {"weight": 1.0, "source_id": None, "description": None, "keywords": None}
+        return edges
+
+    def delete_node(self, node_id: str) -> None:
+        workspace_label = self._get_workspace_label()
+        q = f"MATCH (n:`{workspace_label}` {{entity_id: $entity_id}}) DETACH DELETE n"
+        self._run_cypher(q, {"entity_id": node_id})
+
+    def remove_edges(self, edges: List[Tuple[str, str]]) -> None:
+        workspace_label = self._get_workspace_label()
+        for src, tgt in edges:
+            q = f"""
+            MATCH (s:`{workspace_label}` {{entity_id: $src}})-[r]-(t:`{workspace_label}` {{entity_id: $tgt}})
+            DELETE r
+            """
+            self._run_cypher(q, {"src": src, "tgt": tgt})
+
+    def get_all_nodes(self) -> List[dict]:
+        workspace_label = self._get_workspace_label()
+        q = f"MATCH (n:`{workspace_label}`) RETURN n"
+        resp = self._run_cypher(q)
+        nodes = []
+        if not resp:
+            return nodes
+        for row in resp:
+            # row may be {"n": {...}} or the node structure itself
+            if isinstance(row, dict):
+                if "n" in row and isinstance(row["n"], dict):
+                    node = dict(row["n"])
+                elif "entity_id" in row:
+                    node = dict(row)
+                else:
+                    continue
+                node["id"] = node.get("entity_id")
+                nodes.append(node)
+        return nodes
+
+    def get_all_edges(self) -> List[dict]:
+        workspace_label = self._get_workspace_label()
+        q = f"MATCH (a:`{workspace_label}`)-[r]-(b:`{workspace_label}`) RETURN DISTINCT a.entity_id AS source, b.entity_id AS target, properties(r) AS properties"
+        resp = self._run_cypher(q)
+        edges = []
+        if not resp:
+            return edges
+        for row in resp:
+            props = dict(row.get("properties", {}))
+            props["source"] = row.get("source")
+            props["target"] = row.get("target")
+            edges.append(props)
+        return edges
+
+    def drop(self) -> dict:
+        workspace_label = self._get_workspace_label()
+        try:
+            q = f"MATCH (n:`{workspace_label}`) DETACH DELETE n"
+            self._run_cypher(q)
+            return {"status": "success", "message": f"workspace '{workspace_label}' data dropped"}
+        except Exception as e:
+            logger.error(f"Error dropping Neptune workspace '{workspace_label}': {e}")
+            return {"status": "error", "message": str(e)}
